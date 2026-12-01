@@ -359,6 +359,11 @@ const outputDir = exports.outputDir = function outputDir() {
   return process.env.COMFYUI_OUTPUT ? resolve(process.env.COMFYUI_OUTPUT) : join(COMFYUI_ROOT, 'output')
 }
 
+/** ComfyUI's input directory: where a graph's LoadImage looks a reference image up. */
+const inputDir = exports.inputDir = function inputDir() {
+  return process.env.COMFYUI_INPUT ? resolve(process.env.COMFYUI_INPUT) : join(COMFYUI_ROOT, 'input')
+}
+
 const ensureDir = exports.ensureDir = function ensureDir(dir) {
   mkdirSync(dir, { recursive: true })
   return dir
@@ -1400,7 +1405,7 @@ __moduleInit[8] = function module8(exports, url) {
  */
 /* import from node:fs is hoisted to the file head */
 /* import from node:path is hoisted to the file head */
-const { COMPARE_DIR, COMFYUI_URL, DEFAULT_PIPELINE, MCP_MARK, VIEW_BASE, ensureDir, modelsDir, outputDir } = __modules[1].exports;
+const { COMPARE_DIR, COMFYUI_URL, DEFAULT_PIPELINE, MCP_MARK, VIEW_BASE, ensureDir, inputDir, modelsDir, outputDir, resolveUserPath } = __modules[1].exports;
 const { getJson, postJson, sleep, HttpError } = __modules[2].exports;
 
 /** Client id every submission carries; the same string stamps each node's `_meta`. */
@@ -1429,6 +1434,12 @@ const FOLDER_LOADERS = {
 
 /** The default Krea2/Dasiwa finetune; official int8 is krea2_turbo_int8_convrot.safetensors. */
 const KREA2_UNET = exports.KREA2_UNET = 'DasiwaKrea2TurboRaw_cutedisasterV2Turbo.safetensors'
+
+/** MOSS-Image: the SFT int8 dit, its Qwen3.5-9B text encoder, the Flux2 VAE and the edit LoRA. */
+const MOSS_UNET = exports.MOSS_UNET = 'moss_image_sft_int8_convrot.safetensors'
+const MOSS_CLIP = exports.MOSS_CLIP = 'qwen3.5_9b_w4a8_gptq.safetensors'
+const MOSS_VAE = exports.MOSS_VAE = 'flux2-vae_small.safetensors'
+const MOSS_EDIT_LORA = exports.MOSS_EDIT_LORA = 'moss_image_edit_lora_rank_64_bf16.safetensors'
 
 /** ComfyUI did not finish the prompt before the caller's deadline. */
 const ComfyTimeoutError = exports.ComfyTimeoutError = class ComfyTimeoutError extends Error {
@@ -1797,6 +1808,157 @@ const runKrea2 = exports.runKrea2 = async function runKrea2({
   return runGraph(graph, { timeoutMs, signal, clientId: `${CLIENT_ID}-krea2` })
 }
 
+/**
+ * Build a MOSS-Image graph: CLIPLoader (Qwen3.5-9B, type moss_image) ->
+ * UNETLoader -> skip-layer guidance -> optional LoRA chain -> KSampler ->
+ * optional RealESRGAN_x2plus 2x -> SaveImage under `MossImage/<date>/moss`.
+ *
+ * With `referenceImage` the graph is the official edit path instead: the image
+ * is scaled to one megapixel for `TextEncodeMOSSImageEdit`, that size drives the
+ * Flux2 latent (the requested width/height stop applying), and the model-only
+ * edit LoRA is mounted on the unet so the instruction can see the references.
+ */
+const buildMossWorkflow = exports.buildMossWorkflow = function buildMossWorkflow({
+  prompt,
+  negativePrompt = '',
+  seed,
+  width = 1024,
+  height = 1024,
+  unetName = MOSS_UNET,
+  loraList,
+  upscale = false,
+  steps = 25,
+  cfg = 2.5,
+  samplerName = 'er_sde',
+  scheduler = 'simple',
+  referenceImage,
+} = {}) {
+  const encode = (text) => (referenceImage
+    ? {
+      class_type: 'TextEncodeMOSSImageEdit',
+      inputs: { clip: ['2', 0], prompt: text, edit_format: 'Moss-Image-Edit', image_strength: 1.0, vae: ['3', 0], 'images.image_0': ['11', 0] },
+    }
+    : { class_type: 'CLIPTextEncode', inputs: { clip: ['2', 0], text } })
+  const graph = {
+    1: { class_type: 'UNETLoader', inputs: { unet_name: unetName, weight_dtype: 'default' } },
+    2: { class_type: 'CLIPLoader', inputs: { clip_name: MOSS_CLIP, type: 'moss_image', device: 'default' } },
+    3: { class_type: 'VAELoader', inputs: { vae_name: MOSS_VAE } },
+    4: encode(prompt),
+    5: encode(negativePrompt),
+    7: {
+      class_type: 'KSampler',
+      inputs: {
+        seed,
+        steps,
+        cfg,
+        sampler_name: samplerName,
+        scheduler,
+        denoise: 1.0,
+        model: ['16', 0],
+        positive: ['4', 0],
+        negative: ['5', 0],
+        latent_image: referenceImage ? ['13', 0] : ['6', 0],
+      },
+    },
+    8: { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } },
+  }
+  if (referenceImage) {
+    // one megapixel, cropped to 16 px steps: the size the edit LoRA was trained on
+    graph['10'] = { class_type: 'LoadImage', inputs: { image: referenceImage } }
+    graph['11'] = { class_type: 'ImageScaleToTotalPixels', inputs: { image: ['10', 0], upscale_method: 'lanczos', megapixels: 1.0, resolution_steps: 16 } }
+    graph['12'] = { class_type: 'GetImageSize', inputs: { image: ['11', 0] } }
+    graph['13'] = { class_type: 'EmptyFlux2LatentImage', inputs: { width: ['12', 0], height: ['12', 1], batch_size: 1 } }
+  } else {
+    graph['6'] = { class_type: 'EmptyFlux2LatentImage', inputs: { width, height, batch_size: 1 } }
+  }
+  let prev = '1'
+  if (referenceImage) {
+    graph['17'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: ['1', 0], lora_name: MOSS_EDIT_LORA, strength_model: 1.0 } }
+    prev = '17'
+  }
+  for (const [index, lora] of (loraList ?? []).entries()) {
+    const id = String(20 + index)
+    const strength = lora.strength ?? 1.0
+    graph[id] = {
+      class_type: 'LoraLoader',
+      inputs: { model: [prev, 0], clip: ['2', 0], lora_name: lora.name, strength_model: strength, strength_clip: strength },
+    }
+    prev = id
+  }
+  // layer 22 is the official negative-branch skip layer; the edit path runs it
+  // over the whole schedule, text-to-image stops early so detail can settle.
+  graph['16'] = {
+    class_type: 'SkipLayerGuidanceDiTSimple',
+    inputs: { model: [prev, 0], double_layers: '', single_layers: '22', start_percent: 0.0, end_percent: referenceImage ? 1.0 : 0.5 },
+  }
+  let imageSource = '8'
+  if (upscale) {
+    graph['48'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: 'RealESRGAN_x2plus.pth' } }
+    graph['50'] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: ['48', 0], image: ['8', 0] } }
+    imageSource = '50'
+  }
+  graph['9'] = { class_type: 'SaveImage', inputs: { images: [imageSource, 0], filename_prefix: 'MossImage/%year%-%month%-%day%/moss' } }
+  return graph
+}
+
+/**
+ * Copy a reference image into ComfyUI's input directory and return the name a
+ * LoadImage node sees. Every edit gets its own file: a re-used name would let a
+ * later copy swap the reference under a prompt that is still queued.
+ */
+function stageReferenceImage(path) {
+  const source = resolveUserPath(path)
+  if (!existsSync(source)) throw new Error(`reference image not found: ${source}`)
+  ensureDir(inputDir())
+  const name = `dsh_moss_${Date.now()}_${basename(source).replace(/[^\p{L}\p{N}._-]/gu, '_')}`
+  copyFileSync(source, join(inputDir(), name))
+  return name
+}
+
+/**
+ * Run a MOSS-Image job: text-to-image by default, or an edit when
+ * `referenceImage` is given. The two modes have their own sampling defaults
+ * (25 steps / CFG 2.5 / er_sde for text-to-image, 30 / 4 / euler for the edit
+ * LoRA), so an undefined parameter keeps the mode's own value.
+ */
+const runMoss = exports.runMoss = async function runMoss({
+  prompt,
+  negativePrompt = '',
+  seed,
+  width = 1024,
+  height = 1024,
+  unetName = MOSS_UNET,
+  loraList,
+  upscale = false,
+  steps,
+  cfg,
+  samplerName,
+  scheduler,
+  referenceImage,
+  timeoutMs = 1200000,
+  signal,
+} = {}) {
+  const editing = Boolean(referenceImage)
+  const loras = [...(editing ? [MOSS_EDIT_LORA] : []), ...(loraList ?? []).map((lora) => lora.name)]
+  await validateResources({ unet: unetName, loras, width, height, signal })
+  const graph = buildMossWorkflow({
+    prompt,
+    negativePrompt,
+    seed: seed ?? randomSeed(),
+    width,
+    height,
+    unetName,
+    loraList,
+    upscale,
+    steps: steps ?? (editing ? 30 : 25),
+    cfg: cfg ?? (editing ? 4.0 : 2.5),
+    samplerName: samplerName ?? (editing ? 'euler' : 'er_sde'),
+    scheduler: scheduler ?? (editing ? 'normal' : 'simple'),
+    referenceImage: editing ? stageReferenceImage(referenceImage) : undefined,
+  })
+  return runGraph(graph, { timeoutMs, signal, clientId: `${CLIENT_ID}-moss` })
+}
+
 // ---------------------------------------------------------------- web API
 
 /** `/system_stats`: ComfyUI version, OS and devices. */
@@ -2100,11 +2262,13 @@ const { HttpError, getJson, tryJson } = __modules[2].exports;
 const { ensureReference, loadSamples } = __modules[3].exports;
 const { hostLlm } = __modules[4].exports;
 const { HOST_VISION_CANDIDATES } = __modules[7].exports;
-const { KREA2_UNET, clearQueue, executionError, findNodes, historyToRuns, historyView, interrupt, loadPipeline, makeView, modelNames, nodeInfo, queueView, recentRunSources, requireResource, runGraph, runKrea2, runPipeline, systemStats, viewServerUp, viewUrl } = __modules[8].exports;
+const { KREA2_UNET, MOSS_UNET, clearQueue, executionError, findNodes, historyToRuns, historyView, interrupt, loadPipeline, makeView, modelNames, nodeInfo, queueView, recentRunSources, requireResource, runGraph, runKrea2, runMoss, runPipeline, systemStats, viewServerUp, viewUrl } = __modules[8].exports;
 
 const DEFAULT_UNET = 'anima-base-v1.0.safetensors'
 const DEFAULT_NEGATIVE = '(score_4, score_5, score_6:1.2), worst quality, low quality, normal quality, bad hands, bad feet, bad anatomy, '
   + 'bad proportions, cropped, missing fingers, jpeg artifacts, signature, watermark, username, artist name, extra digit, fewer digits, artistic error'
+/** MOSS-Image's own negative branch, from the ComfyUI template (CFG 2.5 keeps it in the sampler). */
+const MOSS_NEGATIVE = 'nsfw, worst quality, bad anatomy, watermark, jpeg artifact'
 
 /** The default 5-LoRA set attached when `lora_text` is omitted. */
 const DEFAULT_LORAS = [
@@ -2244,11 +2408,12 @@ function renderRepro(value) {
   return lines.join('\n')
 }
 
-/** Anima / Krea2 / whatever the file name suggests — for LoRA metadata searches. */
+/** Anima / Krea2 / MOSS-Image / whatever the file name suggests — for LoRA metadata searches. */
 function deriveBaseModel(unetName) {
   const name = String(unetName ?? '')
   if (/anima/i.test(name)) return 'Anima'
   if (/krea/i.test(name)) return 'Krea2'
+  if (/moss/i.test(name)) return 'MOSS Image'
   return name || undefined
 }
 
@@ -2838,51 +3003,75 @@ const tools = exports.tools = [
       + 'RealESRGAN_x2plus 2x 放大，仅内置节点）；lora_text 省略时自动挂默认 5 件套 LoRA（传 "" 空载），'
       + '用 <lora:文件名:权重> 语法，动态插入标准 LoraLoader 链。engine="krea2"：Krea2/Dasiwa 自然语言模型'
       + '（CLIPLoader qwen3vl_4b_fp8_scaled type krea2，8 步 CFG 1，er_sde/simple，默认 1024x1536），'
-      + 'lora_list 按顺序挂载，upscale=true 加 RealESRGAN_x2plus 2x。提交前校验 unet/LoRA 文件是否存在（comfyui_list_models 可查名）。'
+      + 'lora_list 按顺序挂载，upscale=true 加 RealESRGAN_x2plus 2x。engine="moss"：MOSS-Image（UNETLoader '
+      + 'moss_image_sft_int8_convrot + CLIPLoader qwen3.5_9b_w4a8_gptq type moss_image + flux2-vae_small，'
+      + '25 步 CFG 2.5 er_sde/simple，默认 1024x1024，带官方 22 层 skip layer guidance）；传 reference_image 时走官方'
+      + '编辑路径：自动挂 moss_image_edit_lora，参考图缩到 1MP 当 reference latents，latent 取参考图尺寸（宽高失效），'
+      + '30 步 CFG 4 euler/normal。提交前校验 unet/LoRA 文件是否存在（comfyui_list_models 可查名）。'
       + 'character 或提示词中的 danbooru 角色标签（如 varesa_(genshin_impact)）会自动查缓存、缺失时经 camofox 查 Danbooru 并附带 character_info。'
       + '传 reference_image（参考图路径）时额外生成对比页并返回 view_url。IMPORTANT: 提示词必须先与用户确认再调用；冷启动首次运行可能需要 10-20 分钟。',
     parameters: {
-      prompt: { type: 'string', required: true, description: '正向提示词（anima 用 danbooru tag，krea2 可自然语言）。' },
-      negative_prompt: { type: 'string', description: '负面提示词；省略或空串时使用默认质量黑名单。' },
+      prompt: { type: 'string', required: true, description: '正向提示词（anima 用 danbooru tag，krea2 / moss 可自然语言）。' },
+      negative_prompt: { type: 'string', description: '负面提示词；省略或空串时用该引擎的默认负面（moss 是官方 nsfw/质量黑名单）。' },
       seed: { type: 'integer', description: '随机种子；省略时随机（2^53 以内）。' },
-      width: { type: 'integer', description: '宽度；anima 默认 832，krea2 默认 1024。必须 0 < width <= 4096。' },
-      height: { type: 'integer', description: '高度；anima 默认 1216，krea2 默认 1536。必须 0 < height <= 4096。' },
-      unet_name: { type: 'string', description: `diffusion_models 下的 UNET 文件名；anima 默认 ${DEFAULT_UNET}，krea2 默认 ${KREA2_UNET}。`
+      width: { type: 'integer', description: '宽度；anima 默认 832，krea2 默认 1024，moss 默认 1024（moss 编辑模式取参考图尺寸）。必须 0 < width <= 4096。' },
+      height: { type: 'integer', description: '高度；anima 默认 1216，krea2 默认 1536，moss 默认 1024（moss 编辑模式取参考图尺寸）。必须 0 < height <= 4096。' },
+      unet_name: { type: 'string', description: `diffusion_models 下的 UNET 文件名；anima 默认 ${DEFAULT_UNET}，krea2 默认 ${KREA2_UNET}，moss 默认 ${MOSS_UNET}。`
         + '本机没有默认 krea2 底模时用 comfyui_list_models folder=diffusion_models 查可用文件（官方 int8 版为 krea2_turbo_int8_convrot.safetensors）。' },
-      lora_text: { type: 'string', description: 'LoRA 文本（<lora:文件名:权重>，逗号分隔）；省略时挂默认 5 件套 LoRA，传 "" 空载。' },
-      scheduler: { type: 'string', description: 'anima 调度器（默认 simple）。' },
+      lora_text: { type: 'string', description: 'LoRA 文本（<lora:文件名:权重>，逗号分隔）；省略时挂默认 5 件套 LoRA，传 "" 空载；只对 anima 生效。' },
+      scheduler: { type: 'string', description: '调度器；anima 默认 simple，moss 文生图 simple、编辑 normal。' },
       character: { type: 'string', description: '角色名或 danbooru 标签；省略时从 prompt 中提取 xxx_(series) 形式的标签。' },
-      timeout: { type: 'integer', description: '等待秒数，覆盖排队+生成（默认 600，范围 30-3600）。队列前面有任务时调大。' },
-      engine: { type: 'string', enum: ['anima', 'krea2'], description: '生成引擎，默认 anima。' },
-      steps: { type: 'integer', description: 'anima 采样步数（默认 30；krea2 固定 8）。' },
-      cfg: { type: 'number', description: 'anima 的 CFG（默认 4.0；krea2 固定 1.0）。' },
-      sampler_name: { type: 'string', description: 'anima 采样器（默认 euler_ancestral）。' },
+      timeout: { type: 'integer', description: '等待秒数，覆盖排队+生成（anima 600 / krea2 900 / moss 1200，范围 30-3600）。队列前面有任务时调大。' },
+      engine: { type: 'string', enum: ['anima', 'krea2', 'moss'], description: '生成引擎，默认 anima。' },
+      steps: { type: 'integer', description: '采样步数；anima 默认 30，krea2 固定 8，moss 默认 25（编辑 30）。' },
+      cfg: { type: 'number', description: 'CFG；anima 默认 4.0，krea2 固定 1.0，moss 默认 2.5（编辑 4.0）。' },
+      sampler_name: { type: 'string', description: '采样器；anima 默认 euler_ancestral，krea2 固定 er_sde，moss 默认 er_sde（编辑 euler）。' },
       lora_list: {
         type: 'array',
-        description: 'krea2 的 LoRA 列表（按顺序挂载到 model 与 clip）；anima 请用 lora_text。',
+        description: 'krea2 / moss 的 LoRA 列表（按顺序挂载到 model 与 clip）；anima 请用 lora_text。',
         items: {
           type: 'object',
           additionalProperties: false,
           properties: { name: { type: 'string', required: true, description: 'models/loras/ 下的文件名。' }, strength: { type: 'number', description: '权重，默认 1.0。' } },
         },
       },
-      upscale: { type: 'boolean', description: 'krea2 是否加 RealESRGAN_x2plus 2x 放大（anima 管线自带放大）。' },
-      reference_image: { type: 'string', description: '可选：参考图（原图）绝对路径；给出时生成后返回原图 vs 生成的对比页 view_url。' },
+      upscale: { type: 'boolean', description: 'krea2 / moss 是否加 RealESRGAN_x2plus 2x 放大（anima 管线自带放大）。' },
+      reference_image: { type: 'string', description: '可选：参考图（原图）绝对路径。moss 会把它当编辑输入（i2i，latent 跟参考图尺寸）；三个引擎都会生成原图 vs 生成的对比页 view_url。' },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => textBlock(renderGenerate(value)) },
     async execute(args, exec) {
       const engine = args.engine ?? 'anima'
-      const negative = args.negative_prompt || DEFAULT_NEGATIVE
+      const negative = args.negative_prompt || (engine === 'moss' ? MOSS_NEGATIVE : DEFAULT_NEGATIVE)
       const loraText = args.lora_text === undefined ? DEFAULT_LORA_TEXT : args.lora_text
       const character = args.character || characterFromPrompt(args.prompt)
       const characterInfo = character ? await lookupCharacterInfo(character) : undefined
       const seed = args.seed ?? Math.floor(Math.random() * 2 ** 53)
       let unetName = args.unet_name
       if (engine === 'krea2' && (!unetName || unetName === DEFAULT_UNET)) unetName = KREA2_UNET
+      if (engine === 'moss' && (!unetName || unetName === DEFAULT_UNET)) unetName = MOSS_UNET
       const started = Date.now()
       let run
       let baseModel
-      if (engine === 'krea2') {
+      if (engine === 'moss') {
+        baseModel = deriveBaseModel(unetName)
+        run = await runMoss({
+          prompt: args.prompt,
+          negativePrompt: negative,
+          seed,
+          width: args.width ?? 1024,
+          height: args.height ?? 1024,
+          unetName,
+          loraList: args.lora_list,
+          upscale: !!args.upscale,
+          steps: args.steps,
+          cfg: args.cfg,
+          samplerName: args.sampler_name,
+          scheduler: args.scheduler,
+          referenceImage: args.reference_image,
+          timeoutMs: timeoutMs(args.timeout, 1200),
+          signal: exec.signal,
+        })
+      } else if (engine === 'krea2') {
         baseModel = deriveBaseModel(unetName)
         run = await runKrea2({
           prompt: args.prompt,

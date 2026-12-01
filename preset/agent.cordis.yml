@@ -30,7 +30,7 @@
       - comfyui_lookup_character_tags / comfyui_lookup_character_appearance：角色首次使用必须查规范 tag 与外貌统计，
         不要凭记忆编角色名；查完把提示词交给用户确认再出图。
       - comfyui_list_cached_characters：已经查过的角色（离线可用）。
-      - comfyui_generate：出图主入口（engine=anima 或 krea2，可传 reference_image 生成对比页）。
+      - comfyui_generate：出图主入口（engine=anima / krea2 / moss，可传 reference_image 生成对比页）。
       - comfyui_repro_check：复刻自检，用上游样例元数据原样出图并与上游原图并排展示，供用户目视对比。
       - comfyui_run_workflow：跑任意 workflow JSON（高级用法；用户给了工作流文件时用）。
       - comfyui_extract_image_info：解析 PNG 内嵌元数据（seed / 提示词 / 负面 / LoRA / 采样参数），复刻第一步。
@@ -65,6 +65,10 @@
       - 常规：30-50 步 / CFG 4-5；采样器 er_sde（官方默认）或 euler_ancestral；本机实测 simple 调度器更稳。
       - 分辨率 512² ~ 1536²；管线默认 832x1216；需要更精细时开 upscale（RealESRGAN 2x）。
       - engine=krea2 走自然语言模型（8 步 CFG 1，er_sde/simple，默认 1024x1536）。
+      - engine=moss 走 MOSS-Image（25 步 CFG 2.5，er_sde/simple，默认 1024x1024，带官方 22 层 skip layer guidance；
+        官方提示 SLG 有时会让动漫风过曝，必要时把 layers 置空）；
+        传 reference_image 即走编辑：自动挂 moss_image_edit_lora，参考图缩到 1MP 当 reference latents，
+        latent 取参考图尺寸（宽高参数失效），30 步 CFG 4 euler/normal，改文字指令即可。
 
       # LoRA 规则
       - 完整规范见《LORA_GUIDE.md》：安装器会在预设目录与状态目录各放一份，路径会写在安装输出里；
@@ -97,7 +101,7 @@
   name: '@deepseek-ai/dsh-time-context'
 
 # ── ComfyUI 控制（本预设唯一拥有 comfyui_* 工具的行）────────────────────────
-# 19 个工具：自检/初始化清单/模型指南/模型列表/Anima+Krea2 出图/上游复刻自检/
+# 19 个工具：自检/初始化清单/模型指南/模型列表/Anima+Krea2+MOSS-Image 出图/上游复刻自检/
 # 任意 workflow/历史/队列/节点查询/PNG 元数据/Ollama 识图/小番茄解混淆/
 # Danbooru 角色 tag 与外貌统计/Civitai LoRA 检索下载与 by-hash 反查。
 # `tools/bundle.mjs` 把包内代码打成自包含单文件放在这里，插件因此不依赖

@@ -28,7 +28,7 @@
 | `comfyui_setup_guide` | 初始化清单（每步含操作 / 验证 / 是否必需） | `setup_guide` |
 | `comfyui_get_model_guide` | Anima 官方用法：模型版本、采样参数、提示词规则、限制 | `get_model_guide` |
 | `comfyui_list_models` | 列出 ComfyUI 各模型目录（loras / diffusion_models / text_encoders / vae / upscale_models …） | — |
-| `comfyui_generate` | 出图：Anima 管线（默认）或 Krea2 引擎；可覆盖 steps/cfg/sampler/尺寸/seed；参考图自动生成对比页 | `generate` |
+| `comfyui_generate` | 出图：Anima 管线（默认）、Krea2 或 MOSS-Image（`engine=moss`，文生图 / 参考图编辑）；可覆盖 steps/cfg/sampler/尺寸/seed；参考图自动生成对比页 | `generate` |
 | `comfyui_repro_check` | **复刻自检**：按上游样例元数据原样出图（1216 宽 × 30 步 / CFG 4 / euler_ancestral + 5 件套 LoRA），把结果与上游原图并排展示给你自己目视对比；不做自动评分 | `run_example.py` |
 | `comfyui_run_workflow` | 提交任意 workflow JSON 并等待结果 | — |
 | `comfyui_history` | 历史记录查询与 `mcp`/`manual` 来源标注 | — |
@@ -117,6 +117,31 @@ git clone https://github.com/xingxue-ux/dsh-comfyUI-control
 > `comfyui_status` 会单独检查这 5 个文件（`default_loras.present/missing`）：它们不在 `pipeline.json` 里，
 > 是生成时动态注入的，所以不检查的话新装环境会误报 `ready: true`。
 
+### MOSS-Image 引擎（`engine=moss`）
+
+ComfyUI ≥ 0.46 才带 MOSS-Image（上游 `#17095` 起）。引擎用到这几个文件，缺哪个都会在提交前报
+`resource not found: models/...`：
+
+| 文件 | 默认用途 | 备注 |
+|---|---|---|
+| `diffusion_models/moss_image_sft_int8_convrot.safetensors` | 底模 5.0GB | 8G 显存够用；bf16 版 9.5GB 也能跑，但超出显存靠动态卸载，慢很多 |
+| `text_encoders/qwen3.5_9b_w4a8_gptq.safetensors` | 文本编码器 6.8GB | 官方模板默认；`qwen3.5_9b_int8_convrot`（9.1GB）也可 |
+| `vae/flux2-vae_small.safetensors` | Flux2 VAE 0.23GB | `flux2-vae.safetensors` 亦可 |
+| `loras/moss_image_edit_lora_rank_64_bf16.safetensors` | 编辑 LoRA | 传 `reference_image` 时自动挂载（model-only，权重 1.0） |
+
+来源：Hugging Face / 魔搭的 `Comfy-Org/MOSS-Image`（单文件 ComfyUI 版，与 `OpenMOSS-Team/MOSS-Image-SFT` 同一权重）。
+
+```
+comfyui_generate(prompt='a red fox on mossy temple steps, morning light', engine='moss')                   # 1024²，25 步 CFG 2.5
+comfyui_generate(prompt='Change the fox fur to pure white', engine='moss', reference_image='.../fox.png')  # 编辑路径，30 步 CFG 4
+```
+
+- 文生图：`EmptyFlux2LatentImage` + 官方 22 层 `SkipLayerGuidanceDiTSimple`（0~50%），负面用
+  `nsfw, worst quality, bad anatomy, watermark, jpeg artifact`（CFG 2.5 会真的走负面分支）。
+- 编辑：`LoadImage` → `ImageScaleToTotalPixels`（1MP, lanczos, 16 对齐）→ `TextEncodeMOSSImageEdit`
+  （`edit_format='Moss-Image-Edit'`，参考图编码成 reference latents）→ latent 尺寸取参考图，宽高参数失效。
+- LoRA 走 `lora_list`（模型+文本双端）；编辑 LoRA 是 model-only，由引擎自己挂。
+
 ### 复刻自检（`comfyui_repro_check`）
 
 移植了上游 `run_example.py` 的目的，但**不做 MAE 自动判定**：用上游两个样例的元数据原样出图，
@@ -166,7 +191,7 @@ comfyui_repro_check(sample='repro_sofa_rose')# 只跑一个
 - **工具语义一致**：同样的参数名、同样的返回字段（`prompt_id` / `outputs` / `view_url` /
   `character_info` / `canonical_tag` / `appearance_tags` / `exact` / `kind` / `model_id` /
   `version_id` / `sha256` / `valid_safetensors` …）。
-- **行为一致**：Anima 与 Krea2 两套引擎的参数、LoRA 动态注入、默认 5 件套、
+- **行为一致**：Anima / Krea2 / MOSS-Image 三套引擎的参数、LoRA 动态注入、默认 5 件套、
   30 天角色缓存与缓存键规则、Danbooru wiki 解析规则、Civitai 搜索匹配与打分、
   小番茄 Gilbert 曲线置换与 `--preserve-meta`、识图拒绝关键词与 fallback 逻辑。
 - **实现方式不同**：上游是 Python MCP 进程；本插件是 DSH 进程内的原生工具，
@@ -192,7 +217,7 @@ lib/                              插件实现（打包进 lib/index.js）
   tool.js                         工具定义与参数校验（对齐 harness schema DSL）
   env.js                          路径与环境变量解析
   http.js                         fetch 封装（超时 / 非 2xx 报错 / 只读探活）
-  comfyui.js                      管线、Krea2、提交轮询、历史/队列、对比页
+  comfyui.js                      管线、Krea2、MOSS-Image、提交轮询、历史/队列、对比页
   danbooru.js                     camofox 会话 + Danbooru 角色查询与缓存
   lora-search.js                  Civitai 搜索/反查/下载引擎（每个请求都有超时）
   png.js                          PNG 编解码与文本元数据
@@ -260,6 +285,13 @@ Node 25 把 `node --test <目录>` 当成模块入口，所以用 glob 形式（
 - 小番茄解混淆：enc/dec 两次往返像素完全一致
 - `comfyui_status` 实测：`view_server=online`（`npm run serve-compare` 起着时），
   `comfyui_describe_image` 默认返回「视觉服务默认关闭」且**零网络请求**
+
+MOSS-Image 实测（2026-12-01，RTX 4060 Laptop 8G，ComfyUI 0.46.0，int8 底模 + w4a8 编码器）：
+
+- 文生图 1024×1024 / 25 步 / CFG 2.5 / er_sde：63 秒（2.0 s/it），峰值把 5.2GB 底模与 7.0GB 编码器
+  压在动态显存加载下跑通
+- 编辑（参考图 1MP reference latents）/ 30 步 / CFG 4 / euler：137 秒（4.1 s/it），狐狸换色、构图与背景保持
+- `npm test` → 116 用例 / 110 通过 / 6 跳过（live 用例需要 ComfyUI 与网络）/ 0 失败
 
 ## 已知限制
 

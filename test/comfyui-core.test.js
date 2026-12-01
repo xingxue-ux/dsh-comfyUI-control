@@ -11,6 +11,7 @@ import { deflateSync } from 'node:zlib'
 import { COMPARE_DIR, COMFYUI_URL, MCP_MARK, PLUGIN_DIR, VIEW_BASE } from '../lib/env.js'
 import {
   buildKrea2Workflow,
+  buildMossWorkflow,
   findNode,
   findNodes,
   historyToRuns,
@@ -164,8 +165,61 @@ test('buildKrea2Workflow matches the Krea2 engine contract', () => {
   assert.equal(plain['48'], undefined)
 })
 
-// ---------------------------------------------------------------- extraction
+test('buildMossWorkflow matches the MOSS-Image engine contract', () => {
+  const graph = buildMossWorkflow({ prompt: 'a girl in moss', negativePrompt: 'blurry', seed: 7, loraList: [{ name: 'a.safetensors', strength: 0.5 }], upscale: true })
+  assert.equal(graph['1'].inputs.unet_name, 'moss_image_sft_int8_convrot.safetensors')
+  assert.equal(graph['2'].inputs.clip_name, 'qwen3.5_9b_w4a8_gptq.safetensors')
+  assert.equal(graph['2'].inputs.type, 'moss_image')
+  assert.equal(graph['3'].inputs.vae_name, 'flux2-vae_small.safetensors')
+  assert.equal(graph['4'].class_type, 'CLIPTextEncode')
+  assert.equal(graph['4'].inputs.text, 'a girl in moss')
+  assert.equal(graph['5'].inputs.text, 'blurry')
+  assert.deepEqual(graph['6'].inputs, { width: 1024, height: 1024, batch_size: 1 })
+  assert.equal(graph['7'].inputs.steps, 25)
+  assert.equal(graph['7'].inputs.cfg, 2.5)
+  assert.equal(graph['7'].inputs.sampler_name, 'er_sde')
+  assert.equal(graph['7'].inputs.scheduler, 'simple')
+  assert.deepEqual(graph['7'].inputs.latent_image, ['6', 0])
+  // the user LoRA sits on the unet, the official layer-22 guidance wraps it
+  assert.deepEqual(graph['20'].inputs.model, ['1', 0])
+  assert.deepEqual(graph['20'].inputs.clip, ['2', 0])
+  assert.equal(graph['20'].inputs.strength_model, 0.5)
+  assert.deepEqual(graph['16'].inputs.model, ['20', 0])
+  assert.equal(graph['16'].inputs.single_layers, '22')
+  assert.equal(graph['16'].inputs.end_percent, 0.5)
+  assert.deepEqual(graph['7'].inputs.model, ['16', 0])
+  assert.deepEqual(graph['50'].inputs.image, ['8', 0])
+  assert.equal(graph['9'].inputs.filename_prefix, 'MossImage/%year%-%month%-%day%/moss')
 
+  // edit mode: the reference is scaled to 1 MP, its size drives the flux2 latent,
+  // and the model-only edit LoRA is mounted before the guidance node
+  const edit = buildMossWorkflow({ prompt: 'make the coat black', seed: 1, referenceImage: 'dsh_moss_ref.png', steps: 30, cfg: 4, samplerName: 'euler', scheduler: 'normal' })
+  assert.equal(edit['4'].class_type, 'TextEncodeMOSSImageEdit')
+  assert.equal(edit['4'].inputs.prompt, 'make the coat black')
+  assert.equal(edit['4'].inputs.edit_format, 'Moss-Image-Edit')
+  assert.deepEqual(edit['4'].inputs['images.image_0'], ['11', 0])
+  assert.deepEqual(edit['4'].inputs.vae, ['3', 0])
+  assert.equal(edit['5'].inputs.prompt, '')
+  assert.deepEqual(edit['10'], { class_type: 'LoadImage', inputs: { image: 'dsh_moss_ref.png' } })
+  assert.deepEqual(edit['11'].inputs.image, ['10', 0])
+  assert.equal(edit['11'].inputs.megapixels, 1.0)
+  assert.equal(edit['11'].inputs.resolution_steps, 16)
+  assert.deepEqual(edit['12'].inputs.image, ['11', 0])
+  assert.deepEqual(edit['13'].inputs, { width: ['12', 0], height: ['12', 1], batch_size: 1 })
+  assert.equal(edit['6'], undefined)
+  assert.deepEqual(edit['7'].inputs.latent_image, ['13', 0])
+  assert.equal(edit['7'].inputs.steps, 30)
+  assert.equal(edit['7'].inputs.cfg, 4)
+  assert.equal(edit['7'].inputs.sampler_name, 'euler')
+  assert.equal(edit['7'].inputs.scheduler, 'normal')
+  assert.equal(edit['17'].class_type, 'LoraLoaderModelOnly')
+  assert.equal(edit['17'].inputs.lora_name, 'moss_image_edit_lora_rank_64_bf16.safetensors')
+  assert.equal(edit['17'].inputs.strength_model, 1.0)
+  assert.deepEqual(edit['16'].inputs.model, ['17', 0])
+  assert.equal(edit['16'].inputs.end_percent, 1.0)
+})
+
+// ---------------------------------------------------------------- extraction
 test('parseComfyPrompt reads sampler, model, size, caption and LoRA flavours', () => {
   const generation = parseComfyPrompt(COMFY_PROMPT)
   assert.deepEqual(generation.sampler, { seed: 110661221469510, steps: 30, cfg: 4.0, sampler_name: 'euler_ancestral', scheduler: 'simple', denoise: 1.0 })
@@ -353,7 +407,7 @@ test('every tool is a defineTool definition with a render and a validate-args wr
     assert.ok(tool.description.length > 60, `${tool.name} needs a full description`)
   }
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]))
-  assert.deepEqual(byName.comfyui_generate.parameters.properties.engine.enum, ['anima', 'krea2'])
+  assert.deepEqual(byName.comfyui_generate.parameters.properties.engine.enum, ['anima', 'krea2', 'moss'])
   assert.equal(byName.comfyui_generate.parameters.required.includes('prompt'), true)
   assert.equal(byName.comfyui_generate.parameters.properties.lora_text.type, 'string')
   assert.deepEqual(byName.comfyui_queue.parameters.properties.action.enum, ['status', 'interrupt', 'clear'])
