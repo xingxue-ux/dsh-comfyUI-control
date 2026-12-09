@@ -293,6 +293,23 @@ MOSS-Image 实测（2026-12-01，RTX 4060 Laptop 8G，ComfyUI 0.46.0，int8 底�
 - 编辑（参考图 1MP reference latents）/ 30 步 / CFG 4 / euler：137 秒（4.1 s/it），狐狸换色、构图与背景保持
 - `npm test` → 116 用例 / 110 通过 / 6 跳过（live 用例需要 ComfyUI 与网络）/ 0 失败
 
+## 发布
+
+发版走 **npm Trusted Publishing（OIDC）**，仓库里不存任何 token：
+
+```bash
+npm version patch && git push --follow-tags
+# 或者：git tag v0.1.6 && git push origin v0.1.6
+```
+
+推 tag 后 `.github/workflows/publish.yml` 自动执行：`npm ci` → 校验 tag 与 `package.json` 版本一致
+→ `npm test` → `node tools/verify.mjs` → `npm publish --access public --provenance`。
+
+一次性配置：npmjs.com 上该包的 **Settings → Trusted Publisher**，Provider 选 GitHub Actions，
+Repository 填 `xingxue-ux/dsh-comfyUI-control`，Workflow 填 `publish.yml`。
+
+`js-yaml` 是唯一的 devDependency（只用于生成 `cordis.patch.yml`），运行时依然零依赖。
+
 ## 已知限制
 
 - **视觉服务默认关闭，且默认走宿主模型**：`comfyui_describe_image` 不传 `enable_vision=true` 时

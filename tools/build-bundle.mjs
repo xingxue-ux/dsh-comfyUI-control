@@ -27,8 +27,13 @@ const PLUGIN_ENTRY = join(PACKAGE_DIR, 'preset', 'dsh-comfyui-control', 'lib', '
 const PRESET_ID = 'drawing'
 
 function loadYaml() {
+  // The package's own node_modules comes first: js-yaml is a devDependency so a
+  // CI checkout can build without a DSH installation. The harness profiles stay
+  // as a fallback for a clone that has never run `npm install`.
   const roots = [
+    PACKAGE_DIR,
     process.env.DSH_HARNESS_NODE_MODULES,
+    join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules'),
     join(homedir(), '.dsh', 'profiles', 'node_modules'),
   ].filter(Boolean)
   for (const root of roots) {
@@ -42,7 +47,7 @@ function loadYaml() {
 }
 
 const yaml = loadYaml()
-if (!yaml) throw new Error('js-yaml not found; run this from a machine with the harness installed')
+if (!yaml) throw new Error('js-yaml not found; run `npm install` in the plugin directory')
 
 // `!!js` is a Loader expression, not a YAML type js-yaml knows. Read it as a
 // marked string, write it back as the inline tag on the same line, so the

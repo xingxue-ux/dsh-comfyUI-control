@@ -25,7 +25,14 @@ const PLUGIN = join(PACKAGE_DIR, 'preset', 'dsh-comfyui-control', 'lib', 'index.
 const PRESET_ID = 'drawing'
 
 function loadYaml() {
-  const roots = [process.env.DSH_HARNESS_NODE_MODULES, join(homedir(), '.dsh', 'profiles', 'node_modules')].filter(Boolean)
+  // Same resolution order as tools/build-bundle.mjs: the package's own
+  // devDependency first, so the suite runs in CI without a DSH installation.
+  const roots = [
+    PACKAGE_DIR,
+    process.env.DSH_HARNESS_NODE_MODULES,
+    join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules'),
+    join(homedir(), '.dsh', 'profiles', 'node_modules'),
+  ].filter(Boolean)
   for (const root of roots) {
     try {
       return createRequire(join(root, 'noop.js'))('js-yaml')

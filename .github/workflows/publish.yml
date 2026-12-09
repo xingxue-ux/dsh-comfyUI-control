@@ -1,0 +1,63 @@
+name: publish
+
+# Publishes to npm when a version tag is pushed, using npm Trusted Publishing
+# (OIDC). No token is stored anywhere: the runner exchanges a short-lived
+# identity for publish rights, and npm attaches a provenance statement.
+#
+# One-time setup on npmjs.com, under the package's Settings → Trusted Publisher:
+#   Provider        GitHub Actions
+#   Repository      xingxue-ux/dsh-comfyUI-control
+#   Workflow file   publish.yml
+#   Environment     (leave empty)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Trusted publishing needs npm 11.5.1 or newer.
+      - name: Upgrade npm
+        run: npm install -g npm@latest
+
+      - name: Install
+        run: npm ci
+
+      - name: Tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "tag $tag does not match package.json version $version"
+            exit 1
+          fi
+
+      - name: Test
+        run: npm test
+
+      - name: Verify the bundle
+        run: node tools/verify.mjs
+
+      # `prepack` rebuilds cordis.patch.yml and the bundled plugin; the test step
+      # above already fails when the committed build has drifted.
+      - name: Publish
+        run: npm publish --access public --provenance
