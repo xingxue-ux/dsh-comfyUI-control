@@ -107,6 +107,20 @@
           "source": {
             "type": "npm"
           }
+        },
+        {
+          "version": "0.1.6",
+          "publishTimestamp": 1796825394,
+          "source": {
+            "type": "npm"
+          }
+        },
+        {
+          "version": "0.1.7",
+          "publishTimestamp": 1797599707,
+          "source": {
+            "type": "npm"
+          }
         }
       ]
     }
