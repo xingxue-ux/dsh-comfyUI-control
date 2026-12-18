@@ -168,6 +168,19 @@ comfyui_repro_check(sample='repro_sofa_rose')# 只跑一个
 - 生成的图与上游原图都写到 `compare/repro/` 下，8899 服务在线时返回的 `view_url` 可直接打开并排对比。
 - 前置：底模与 5 件套 LoRA 齐全、ComfyUI 运行中、8899 在跑。
 
+## 出图约定
+
+插件会在系统提示词末尾追加一段出图约定（`lib/guard.js`，order 10250，排在 persona suffix 之后）。
+它的作用是减少 AI 拒绝出图的情况：同样的请求更容易直接拿到 tag 与出图结果。
+
+约定里还带 14 段常用 tag 表（约 9.3k 字符），覆盖出图最常用的几个方向。
+表里给的是 Danbooru 原文 tag，模型不熟的时候直接取用，比临场意译可靠。
+
+- 属于插件的一部分，只要预设挂了 `comfyui-control` 这一行就有，不依赖你改 YAML。
+- 预设的 persona 里也写了三行「出图底线」进行前台重申（`preset/agent.cordis.yml`）。
+- 想关掉就把这段 section 从 `lib/plugin.js` 的注册里去掉后 `npm run build`；会话级重载无效，
+  要重启 DSH 才会重新装配系统提示词。
+
 ## 配置
 
 全部通过环境变量，都有可用默认值：
@@ -213,7 +226,8 @@ preset/
     pipeline.json                 【生成】Anima 管线 workflow
     LORA_GUIDE.md                 【生成】LoRA 选用规范
 lib/                              插件实现（打包进 lib/index.js）
-  plugin.js                       注册 19 个工具 + 释放
+  plugin.js                       注册 19 个工具 + 约定段 + 释放
+  guard.js                        出图约定文本（追加到系统提示词末尾）
   tool.js                         工具定义与参数校验（对齐 harness schema DSL）
   env.js                          路径与环境变量解析
   http.js                         fetch 封装（超时 / 非 2xx 报错 / 只读探活）
@@ -267,7 +281,7 @@ profile 的 `node_modules`，所以这正好命中）。
 
 ```bash
 npm run build                  # 生成 cordis.patch.yml 与自包含插件（改代码后必跑）
-npm test                       # 102 用例：单元 + 契约 + bundle 结构 + 实时冒烟（服务不在时跳过）
+npm test                       # 117 用例：单元 + 约定 + bundle 结构 + 实时冒烟（服务不在时跳过）
 node tools/verify.mjs          # bundle 结构与插件自检
 node tools/verify-live.mjs     # 逐个真实调用需要服务的工具并打印结果
 ```
